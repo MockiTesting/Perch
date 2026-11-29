@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Perch — Application Icon (1024×1024)
+  忠实还原 Resources/AppIcon.png 的设计，改用 SVG 矢量以彻底消除位图裁切产生的"虚线"问题。
+  结构（1024 坐标，实测）：
+    底板：squircle x100 y100 w824 h824 rx185，青绿→深蓝绿对角渐变
+    两张白纸（左纸稍小左倾 / 右纸稍大右倾，插在托盘里，下端被托盘盖住）
+    右纸左下角灰色折角
+    托盘：横向大圆角矩形（白→浅灰），底部中央青蓝胶囊拉手
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <!-- 底板：青绿→深蓝绿对角渐变（左上亮 → 右下深） -->
+    <linearGradient id="p-shell" x1="0.12" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#8FD8DE"/>
+      <stop offset="0.45" stop-color="#47A9BC"/>
+      <stop offset="1" stop-color="#1E7FA6"/>
+    </linearGradient>
+
+    <!-- 底板顶部高光 -->
+    <linearGradient id="p-specular" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- 底板内缘受光 -->
+    <linearGradient id="p-rim" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.5"/>
+      <stop offset="0.4" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- 托盘：白→浅灰垂直渐变 -->
+    <linearGradient id="p-tray" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.55" stop-color="#EEF2F4"/>
+      <stop offset="1" stop-color="#DDE4E8"/>
+    </linearGradient>
+
+    <!-- 托盘中央青蓝胶囊拉手 -->
+    <linearGradient id="p-pill" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#3FA8C4"/>
+      <stop offset="1" stop-color="#1B7A9E"/>
+    </linearGradient>
+
+    <!-- 纸张：近白渐变 -->
+    <linearGradient id="p-paper" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#FDFEFF"/>
+      <stop offset="1" stop-color="#EFF3F5"/>
+    </linearGradient>
+
+    <!-- 折角灰 -->
+    <linearGradient id="p-fold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#D3DBDE"/>
+      <stop offset="1" stop-color="#C2CACE"/>
+    </linearGradient>
+
+    <!-- 投影 -->
+    <filter id="p-tray-shadow" x="-20%" y="-20%" width="140%" height="160%">
+      <feDropShadow dx="0" dy="8" stdDeviation="14" flood-color="#0B3B4E" flood-opacity="0.30"/>
+    </filter>
+    <filter id="p-paper-shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#0B3B4E" flood-opacity="0.24"/>
+    </filter>
+
+    <clipPath id="p-clip">
+      <rect x="100" y="100" width="824" height="824" rx="185"/>
+    </clipPath>
+  </defs>
+
+  <!-- 容器 -->
+  <g id="container">
+    <rect id="shell" x="100" y="100" width="824" height="824" rx="185" fill="url(#p-shell)"/>
+    <g clip-path="url(#p-clip)">
+      <rect id="specular" x="100" y="100" width="824" height="360" fill="url(#p-specular)"/>
+    </g>
+    <rect id="shell-rim" x="101" y="101" width="822" height="822" rx="184"
+          stroke="url(#p-rim)" stroke-width="2"/>
+  </g>
+
+  <!-- 后层：左纸（稍小，左倾，插在托盘里） -->
+  <g id="paper-left" filter="url(#p-paper-shadow)">
+    <rect x="215" y="185" width="250" height="330" rx="22" fill="url(#p-paper)"
+          transform="rotate(-9 340 350)"/>
+  </g>
+
+  <!-- 前层：右纸（稍大，右倾，右下折角） -->
+  <g id="paper-right" filter="url(#p-paper-shadow)">
+    <g transform="rotate(7 560 340)">
+      <rect x="470" y="160" width="260" height="350" rx="24" fill="url(#p-paper)"/>
+      <!-- 右下折角：灰色三角（折起的背面，位于托盘之上可见区域） -->
+      <path d="M 700 300 L 730 300 L 730 340 L 700 340 Z" fill="url(#p-fold)"/>
+    </g>
+  </g>
+
+  <!-- 托盘：前层，盖住纸张下端 -->
+  <g id="tray" filter="url(#p-tray-shadow)">
+    <rect x="190" y="488" width="644" height="252" rx="44" fill="url(#p-tray)"/>
+    <!-- 托盘顶部高光 -->
+    <rect x="208" y="496" width="608" height="14" rx="7" fill="#FFFFFF" fill-opacity="0.85"/>
+    <!-- 内缘高光描边 -->
+    <rect x="191" y="489" width="642" height="250" rx="43" fill="none"
+          stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="3"/>
+    <!-- 底部中央青蓝胶囊拉手 -->
+    <rect x="452" y="722" width="120" height="28" rx="14" fill="url(#p-pill)"/>
+  </g>
+</svg>

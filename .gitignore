@@ -1,0 +1,11 @@
+# 构建产物
+.build/
+build/
+
+# 系统与编辑器杂项
+.DS_Store
+*.DS_Store
+*.xcuserstate
+
+# 图标迭代过程产物（成品在 Resources/，源文件在 Assets/）
+generated-icons/
