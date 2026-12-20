@@ -217,7 +217,6 @@ final class FileDragView<Content: View>: NSView, NSDraggingSource {
                          operation: NSDragOperation) {
         // AppKit 的约定：`operation` 为空 = 这次拖拽被取消（Esc / 落点拒绝 / 丢在空白处），
         // 什么都没发生，暂存区一律不动。这也是 AppKit 的通行判据。
-        let accepted = !operation.isEmpty
         let dragged = activeItems
         let wasMove = movingOriginals
         store.isDraggingOut = false
@@ -226,7 +225,7 @@ final class FileDragView<Content: View>: NSView, NSDraggingSource {
         movingOriginals = false
         hasStarted = false
         store.finishDragOut(dragged,
-                            accepted: accepted,
+                            operation: operation,
                             wasMove: wasMove,
                             removeAfterDragOut: settings.removeAfterDragOut)
         store.onDragOutCompleted?(operation)

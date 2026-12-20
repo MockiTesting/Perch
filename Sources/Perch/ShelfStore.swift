@@ -20,6 +20,11 @@ final class ShelfItem: Identifiable {
     /// 文件字节数（目录/未就绪时为空），用于头部总计与单元格副标题。
     var byteCount: Int64?
 
+    /// 该条目是否由文件承诺物化而来（副本落在 `ShelfStore.promiseDirectory`，生命周期由我们负责）。
+    var isPromiseCopy = false
+    /// 物化完成那一刻的文件标识。回收副本前先比对，避免把同一路径上后来出现的别的文件删掉。
+    var promiseFileIdentifier: NSObject?
+
     init(url: URL? = nil, state: ItemState = .pending) {
         self.id = UUID()
         self.url = url
@@ -69,6 +74,12 @@ final class ShelfStore {
 
     /// 提示的自动消隐任务（新提示会取消旧的，避免先来的把后来的提前清掉）。
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
+    /// 当前提示的归属标识：撤销时只撤自己那一条。
+    @ObservationIgnored private var noticeToken: UUID?
+    /// 正在做「移动拖出后核对」的条目：失效清理要跳过它们，避免与核对抢同一条目。
+    @ObservationIgnored private var reconcilingItemIDs: Set<UUID> = []
+    /// 失效条目清理正在进行中（避免连续呼出时重复扫盘）。
+    @ObservationIgnored private var isPruning = false
 
     var selection: Set<UUID> = []
 
@@ -76,28 +87,103 @@ final class ShelfStore {
     @ObservationIgnored var onPresentationChange: (() -> Void)?
     /// 一次拖出结束（`operation` 非空表示确实落到了目标）。
     @ObservationIgnored var onDragOutCompleted: ((NSDragOperation) -> Void)?
+    /// 保留档移动拖出：等文件真的离开源位置、条目随之移出后，暂存区若因此变空则回调。
+    @ObservationIgnored var onDragOutEmptied: (() -> Void)?
 
     var isEmpty: Bool { items.isEmpty }
     var count: Int { items.count }
+
+    // MARK: - 承诺副本目录
+
+    /// 承诺物化的专用目录。不直接用系统临时目录的根：那样清理范围说不清，
+    /// 也无法在启动时判断哪些文件是我们自己的。
+    static var promiseDirectory: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("PerchPromises", isDirectory: true)
+    }
+
+    /// 启动时清理专用目录里早于 `seconds` 的残留（上次运行遗留、拖出后未回收的副本）。
+    /// 启动时没有任何条目引用这些文件；留一段余量是为了不打断上一次运行刚发起的 Finder 拷贝。
+    static func purgePromiseDirectory(olderThan seconds: TimeInterval = 600) {
+        let manager = FileManager.default
+        let directory = promiseDirectory
+        guard let entries = try? manager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: []) else { return }
+        let cutoff = Date().addingTimeInterval(-seconds)
+        for url in entries {
+            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                ?? .distantPast
+            guard modified < cutoff else { continue }
+            try? manager.removeItem(at: url)
+        }
+    }
+
+    @discardableResult
+    private static func ensurePromiseDirectory() -> URL {
+        let directory = promiseDirectory
+        if !FileManager.default.fileExists(atPath: directory.path) {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        return directory
+    }
+
+    private static func fileIdentifier(of url: URL) -> NSObject? {
+        (try? url.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier) as? NSObject
+    }
+
+    /// 回收一份承诺副本。只删专用目录里的文件，并且文件标识要与物化那一刻一致；
+    /// 标识读不到就不删，交给启动清理兜底。
+    private static func reclaimPromiseCopy(at url: URL, identifier: NSObject?) {
+        let manager = FileManager.default
+        let root = promiseDirectory.standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        guard path.hasPrefix(root.hasSuffix("/") ? root : root + "/") else { return }
+        guard manager.fileExists(atPath: path) else { return }
+        guard let identifier, let current = fileIdentifier(of: url), current.isEqual(identifier) else { return }
+        try? manager.removeItem(at: url)
+    }
+
+    /// 条目离开暂存区后延迟回收它的承诺副本：留出时间给可能仍在进行的 Finder 拷贝。
+    private func schedulePromiseReclaim(for item: ShelfItem) {
+        guard item.isPromiseCopy, let url = item.url else { return }
+        let identifier = item.promiseFileIdentifier
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(60))
+            guard self != nil else { return }
+            Self.reclaimPromiseCopy(at: url, identifier: identifier)
+        }
+    }
 
     // MARK: - 状态提示
 
     /// 显示一条提示，并在 `seconds` 秒后自动消失。
     /// 同类提示连续触发时重置计时，避免前一条的计时把后一条提前抹掉。
-    func showNotice(_ text: String, seconds: Double = 2.8) {
+    /// `token` 用来认领这条提示：并发核对时，撤销只撤自己那一条，不会误伤别人的。
+    @discardableResult
+    func showNotice(_ text: String, seconds: Double = 2.8, token: UUID = UUID()) -> UUID {
         noticeTask?.cancel()
         notice = text
+        noticeToken = token
         noticeTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(Int(seconds * 1000)))
-            guard !Task.isCancelled, let self, self.notice == text else { return }
+            guard !Task.isCancelled, let self, self.notice == text, self.noticeToken == token else { return }
             self.notice = nil
         }
+        return token
     }
 
     func clearNotice() {
         noticeTask?.cancel()
         noticeTask = nil
         notice = nil
+        noticeToken = nil
+    }
+
+    /// 只撤销自己那条提示；当前提示已经属于别人时什么都不做。
+    func clearNotice(ifToken token: UUID) {
+        guard noticeToken == token else { return }
+        clearNotice()
     }
 
     /// 接收一次拖放，返回是否接受了文件。
@@ -129,25 +215,133 @@ final class ShelfStore {
         for promise in promises {
             accepted = true
             let item = ShelfItem(state: .pending)
+            item.isPromiseCopy = true
             items.append(item)
-            // 异步物化文件承诺。
-            let dest = FileManager.default.temporaryDirectory
+            // 异步物化文件承诺。副本落在专用目录，条目离开暂存区后由我们回收。
+            let dest = Self.ensurePromiseDirectory()
             promise.receivePromisedFiles(atDestination: dest, operationQueue: .main) { [weak self, weak item] fileURL, error in
                 MainActor.assumeIsolated {
                     guard let item, let self else { return }
                     if error == nil, !fileURL.path.isEmpty {
+                        // 回调迟到也照常接收：条目可能已被判为失败，这里升级回就绪。
+                        if item.state == .failed, self.notice == Self.promiseFailureNotice { self.clearNotice() }
                         item.url = fileURL
                         item.state = .ready
+                        item.promiseFileIdentifier = Self.fileIdentifier(of: fileURL)
                         self.loadMetadata(for: item, url: fileURL)
-                    } else {
+                    } else if item.state != .failed {
                         item.state = .failed
-                        self.showNotice("部分文件未能读取")
+                        self.showNotice(Self.promiseFailureNotice)
                     }
                 }
             }
+            watchPromise(promise, for: item, in: dest)
         }
         if accepted { clearNotice() }
         return accepted
+    }
+
+    // MARK: - 承诺物化看护
+
+    private static let promiseFailureNotice = "部分文件未能读取"
+    /// 轮询间隔、停滞阈值与总时长兜底。
+    private static let promisePollSeconds: Double = 2
+    private static let promiseStallSeconds: Double = 90
+    private static let promiseCapSeconds: Double = 30 * 60
+
+    /// 看护一次承诺物化：系统对「取消/失败」一定会回调，缺的是「源 App 挂死、回调永不触发」。
+    /// 判据是**是否还在写**而不是总时长——大文件导出、云盘按需下载都可能持续好几分钟。
+    private func watchPromise(_ promise: NSFilePromiseReceiver, for item: ShelfItem, in directory: URL) {
+        Task { [weak self, weak item] in
+            let start = Date()
+            var lastSignature: WriteSignature?
+            var lastChange = start
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(Self.promisePollSeconds))
+                guard let self, let item, self.items.contains(where: { $0.id == item.id }) else { return }
+                guard item.state == .pending else { return }   // 已就绪或已失败，收工
+                let signature = Self.writeSignature(of: promise.fileNames, in: directory)
+                if signature != lastSignature {
+                    lastSignature = signature
+                    lastChange = Date()
+                }
+                let stalled = Date().timeIntervalSince(lastChange) >= Self.promiseStallSeconds
+                let expired = Date().timeIntervalSince(start) >= Self.promiseCapSeconds
+                guard stalled || expired else { continue }
+                item.state = .failed
+                self.showNotice(Self.promiseFailureNotice)
+                return
+            }
+        }
+    }
+
+    /// 「写到哪里了」的快照：总字节数与最新修改时间。两者都不变即视为停滞。
+    private struct WriteSignature: Equatable {
+        var size: Int
+        var modified: Date
+    }
+
+    private static func writeSignature(of names: [String], in directory: URL) -> WriteSignature? {
+        guard !names.isEmpty else { return nil }
+        var total = 0
+        var latest = Date.distantPast
+        for name in names {
+            let url = directory.appendingPathComponent(name)
+            guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else { continue }
+            total += values.fileSize ?? 0
+            if let date = values.contentModificationDate, date > latest { latest = date }
+        }
+        return WriteSignature(size: total, modified: latest)
+    }
+
+    // MARK: - 失效条目清理
+
+    /// 清理源文件已被外部移动或删除的条目。
+    ///
+    /// 只在「文件确实不存在 + 所在卷仍挂载 + 该卷是本地卷 + 父目录可读」时移除；
+    /// 外置盘拔出、网络/云盘离线、权限不足一律保留——这几种情况下 `fileExists` 也会是 false，
+    /// 但文件并没有丢。
+    func pruneMissingEntries() {
+        guard !isPruning, !isDraggingOut else { return }
+        let snapshot: [(id: UUID, url: URL)] = items.compactMap { item in
+            guard item.state == .ready, let url = item.url, !reconcilingItemIDs.contains(item.id) else { return nil }
+            return (item.id, url)
+        }
+        guard !snapshot.isEmpty else { return }
+        isPruning = true
+        Task.detached(priority: .utility) {
+            let stale = Self.findStaleEntries(in: snapshot)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isPruning = false
+                guard !stale.isEmpty else { return }
+                self.remove(Set(stale), reclaimPromiseCopies: false)
+            }
+        }
+    }
+
+    /// 扫盘部分不碰主线程状态，因此标成 `nonisolated`，可以在后台任务里直接跑。
+    nonisolated private static func findStaleEntries(in snapshot: [(id: UUID, url: URL)]) -> [UUID] {
+        let manager = FileManager.default
+        let volumes = (manager.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeIsLocalKey], options: []) ?? [])
+            .map { (path: $0.standardizedFileURL.path, url: $0) }
+        var stale: [UUID] = []
+        for entry in snapshot {
+            let path = entry.url.standardizedFileURL.path
+            guard !manager.fileExists(atPath: path) else { continue }
+            // 父目录还在且可读，才说明「文件真的不在了」，而不是权限或挂载问题。
+            let parent = entry.url.deletingLastPathComponent().path
+            guard manager.fileExists(atPath: parent), manager.isReadableFile(atPath: parent) else { continue }
+            // 取包含该路径的挂载卷；嵌套挂载时取最长前缀。
+            let hit = volumes
+                .filter { path == $0.path || path.hasPrefix($0.path.hasSuffix("/") ? $0.path : $0.path + "/") }
+                .max { $0.path.count < $1.path.count }
+            guard let volume = hit?.url else { continue }   // 卷没挂载：保留
+            let isLocal = (try? volume.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) ?? false
+            guard isLocal else { continue }                 // 网络/云盘卷：保留
+            stale.append(entry.id)
+        }
+        return stale
     }
 
     /// 暂存区里是否已有指向同一个文件的条目（`/a` 与 `/a/.` 视为同一路径）。
@@ -177,28 +371,57 @@ final class ShelfStore {
     /// - 保留档：复制保留；移动要核对原件是否真的离开原路径
     ///   （跨卷移动是复制 + 删源，Finder 做完需要时间），才移除条目。
     ///
-    /// `wasMove` 是**用户的意图**（拖出前是否按住修饰键决定的语义），不是落点返回的操作掩码。
-    /// 之前用 `operation.contains(.move)` 判断「Finder 是否搬走了文件」，这是错的：
-    /// Finder 对「拖回文件自己所在的目录」返回 `.generic`（rawValue 4），不是 `.move`（16），
-    /// 于是保留档的核对分支永远进不去，也就从不出「文件已在原位置」的提示。
-    /// 现在只按意图分流，是否真的搬动交给 `reconcileMovedDrag` 轮询源文件是否存在来判断。
+    /// `wasMove` 是**用户的意图**（拖出前按住修饰键决定的语义），不是落点返回的操作掩码。
+    /// 是否搬动、何时移出，一律由「源文件是否还在原路径」决定；`operation` 只用来区分
+    /// 「落点收下了 move、正在搬运」与「落点是同目录空操作（Finder 回 `.generic`，rawValue 4）」，
+    /// 仅影响要不要提示「文件已在原位置」，不参与是否移除的判断。
     func finishDragOut(_ dragged: [ShelfItem],
-                       accepted: Bool,
+                       operation: NSDragOperation,
                        wasMove: Bool,
                        removeAfterDragOut: Bool) {
-        guard accepted, !dragged.isEmpty else { return }
+        guard !operation.isEmpty, !dragged.isEmpty else { return }
         if removeAfterDragOut {
-            let stillThere = wasMove && dragged.contains { $0.url.map(Self.exists) ?? false }
-            remove(Set(dragged.map(\.id)))
-            if stillThere {
-                // 同目录移动是 Finder 的空操作：文件本来就在目标位置，磁盘上没有任何改动。
-                // 这条提示要活得久一点——暂存区在这之后会变空并被收起，得让人读完。
-                showNotice(sameLocationNotice(count: dragged.count), seconds: 3.0)
-            }
+            // 默认档：落点收下即移出。条目已经交出去，提示只能靠观察源文件来定。
+            remove(Set(dragged.map(\.id)), reclaimPromiseCopies: false)
+            if wasMove { reportSameLocationIfUnchanged(dragged, confirmedMove: operation.contains(.move)) }
         } else if wasMove {
             // 保留档：移动拖出后核对原件是否真的离开原路径（跨卷移动是复制 + 删源，
             // 需要给 Finder 一点时间）；拖回自己所在目录时文件不会动，条目按策略保留。
-            reconcileMovedDrag(dragged)
+            reconcileMovedDrag(dragged, confirmedMove: operation.contains(.move))
+        }
+    }
+
+    /// 默认档下的「同目录空操作」提示。
+    ///
+    /// **松手瞬间不能判断**：跨卷移动是「复制到目标卷 + 删源」，此刻源文件必然还在，
+    /// 同步检查 `fileExists` 会把正在搬运的文件误报成「文件已在原位置」。
+    /// 这里先给半秒看 Finder 有没有在动（同卷移动是 rename，几毫秒完成）；
+    /// 落点没有收下搬运请求、这半秒里也没有任何文件消失，才提示。
+    /// 提示挂出后继续盯着：若发现文件其实正在搬走，立即撤销，不能留一句假话在屏幕上。
+    private func reportSameLocationIfUnchanged(_ dragged: [ShelfItem], confirmedMove: Bool) {
+        let targets = dragged.compactMap(\.url)
+        guard !targets.isEmpty else { return }
+        let prompt = sameLocationNotice(count: dragged.count)
+        let token = UUID()
+        let stillExists = Self.exists
+
+        Task { [weak self] in
+            var anyVanished = false
+            for _ in 0..<12 {
+                if targets.contains(where: { !stillExists($0) }) { anyVanished = true; break }
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            }
+            guard let self, !anyVanished, !confirmedMove else { return }
+            self.showNotice(prompt, seconds: 3.0, token: token)
+            let deadline = Date().addingTimeInterval(3.0)
+            while !Task.isCancelled, Date() < deadline {
+                do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+                guard self.notice != nil else { return }
+                if targets.contains(where: { !stillExists($0) }) {
+                    self.clearNotice(ifToken: token)
+                    return
+                }
+            }
         }
     }
 
@@ -208,58 +431,118 @@ final class ShelfStore {
     /// 都归它管。这里只负责收尾——原件确实不在原路径了才把条目移除；
     /// 原件还在就保留，并说明磁盘上什么都没发生。
     ///
-    /// 判定分两段，因为两种情况的耗时差两个数量级：
-    ///  - **快速段**（12 × 50ms ≈ 0.6s）：同卷移动是 rename，几毫秒就完成。这半秒里
-    ///    一个文件都没动，基本可以断定落点就是源目录（Finder 空操作），立刻给提示。
-    ///    旧实现固定等满 12 × 200ms = 2.4s 才判定，外部体感就是「拖完三四秒才冒提示」。
-    ///  - **观察段**（最多再 6s）：万一这半秒只是跨卷复制还没写完，继续按 200ms 粒度盯。
-    ///    真搬走了就移出条目，并把刚才那条「未产生改动」撤掉——不能留一句假话在屏幕上。
-    func reconcileMovedDrag(_ dragged: [ShelfItem]) {
+    /// **跨卷移动等于「复制到目标卷 + 删源」，耗时随体积线性增长**：几十个大文件
+    /// 可能要几分钟，期间源路径一直存在。因此核对不能设固定短时上限——旧实现
+    /// 6 秒后就收工，文件随后才搬完，条目就永远留在暂存区。现在改为退避轮询：
+    /// 文件消失一条就移除一条。
+    ///
+    /// 停止条件只有两个：**全部消失**，或**长时间毫无变化**。不再设总时长上限——
+    /// 只要还在推进（有文件消失，或源文件仍在被改动）就继续盯；落点确认收下 move 时
+    /// 连「长时间无变化」也不放弃，单个大文件跨卷拷贝可能超过半小时。
+    ///
+    /// - Parameter confirmedMove: AppKit 回传的落点操作含 `.move`。同目录空操作
+    ///   Finder 回的是 `.generic`，据此区分「复制还在进行」与「真的没搬」，
+    ///   避免往复制中的大文件甩一句「文件已在原位置」。它只影响提示与放弃时机，
+    ///   不参与是否移除条目的判断。
+    func reconcileMovedDrag(_ dragged: [ShelfItem], confirmedMove: Bool) {
         let targets: [(id: UUID, url: URL)] = dragged.compactMap { item in
             item.url.map { (id: item.id, url: $0) }
         }
         guard !targets.isEmpty else { return }
         let prompt = sameLocationNotice(count: dragged.count)
+        let token = UUID()
         let stillExists = Self.exists
+        // 核对期间这些条目不参与失效清理，避免两边同时处理同一条目。
+        let watched = Set(targets.map(\.id))
+        reconcilingItemIDs.formUnion(watched)
 
         Task { [weak self] in
-            // 快速段：先确认 Finder 到底有没有在动。
-            var movedDuringQuickWindow = false
+            defer { self?.reconcilingItemIDs.subtract(watched) }
+            // 快速段：先确认 Finder 到底有没有在动。同卷移动是 rename，几毫秒就完成。
+            var anyVanishedQuickly = false
             for _ in 0..<12 {
                 if targets.contains(where: { !stillExists($0.url) }) {
-                    movedDuringQuickWindow = true
+                    anyVanishedQuickly = true
                     break
                 }
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
             }
 
             guard let self else { return }
-            if !movedDuringQuickWindow {
-                // 同目录空操作：文件本就在目标位置，磁盘上没有任何改动，立刻说清楚。
-                self.showNotice(prompt, seconds: 3.0)
+            if !anyVanishedQuickly && !confirmedMove {
+                // 落点没有收下搬运请求，0.6 秒内也没任何文件消失：同目录空操作。
+                self.showNotice(prompt, seconds: 3.0, token: token)
             }
 
-            // 观察段：跨卷移动是复制 + 删源，大文件可能要好几秒。
-            let deadline = Date().addingTimeInterval(6)
-            while Date() < deadline, targets.contains(where: { stillExists($0.url) }) {
+            var remaining = Set(targets.map(\.id))
+            remaining.formIntersection(self.items.map(\.id))
+            var signatures = Self.signatures(of: targets, in: remaining)
+            var lastProgress = Date()
+            var poll = 0
+            var removedAny = false
+            while !remaining.isEmpty {
                 if Task.isCancelled { return }
-                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                let gone = Set(targets.filter { remaining.contains($0.id) && !stillExists($0.url) }.map(\.id))
+                if !gone.isEmpty {
+                    self.clearNotice(ifToken: token)
+                    self.remove(gone, reclaimPromiseCopies: false)
+                    remaining.subtract(gone)
+                    removedAny = true
+                    // 用户可能在此期间手动移除了剩余条目：别为已经不存在的条目继续轮询。
+                    remaining.formIntersection(self.items.map(\.id))
+                    lastProgress = Date()
+                    signatures = Self.signatures(of: targets, in: remaining)
+                    if remaining.isEmpty { break }
+                } else {
+                    let current = Self.signatures(of: targets, in: remaining)
+                    if current != signatures {
+                        signatures = current
+                        lastProgress = Date()
+                    } else if !confirmedMove,
+                              Date().timeIntervalSince(lastProgress) >= Self.reconcileIdleLimit {
+                        break   // 长时间毫无变化：同目录空操作，或这次根本搬不动
+                    }
+                }
+                let milliseconds = poll < 10 ? 200 : (poll < 40 ? 500 : 1000)
+                do { try await Task.sleep(for: .milliseconds(milliseconds)) } catch { return }
+                poll += 1
             }
-
-            let removed = Set(targets.filter { !stillExists($0.url) }.map(\.id))
-            guard !removed.isEmpty else { return }
-            if !movedDuringQuickWindow, self.notice == prompt { self.clearNotice() }
-            self.remove(removed)
+            if removedAny, self.items.isEmpty { self.onDragOutEmptied?() }
         }
     }
 
-    func remove(_ ids: Set<UUID>) {
+    /// 源文件快照：大小 + 修改时间，用来判断「是否还在被改动」。
+    private struct SourceSignature: Equatable {
+        var size: Int
+        var modified: Date
+    }
+
+    /// 长时间毫无变化就放弃核对（仅在落点没有确认 move 时生效）。
+    private static let reconcileIdleLimit: TimeInterval = 30 * 60
+
+    private static func signatures(of targets: [(id: UUID, url: URL)], in remaining: Set<UUID>) -> [UUID: SourceSignature] {
+        var result: [UUID: SourceSignature] = [:]
+        for target in targets where remaining.contains(target.id) {
+            guard let values = try? target.url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else { continue }
+            result[target.id] = SourceSignature(size: values.fileSize ?? 0,
+                                                modified: values.contentModificationDate ?? .distantPast)
+        }
+        return result
+    }
+
+    /// - Parameter reclaimPromiseCopies: 是否回收承诺副本。手动移除与清空为 `true`；
+    ///   拖出导致的移除为 `false` —— Finder 的拷贝可能仍在进行，副本留到下次启动统一清理。
+    func remove(_ ids: Set<UUID>, reclaimPromiseCopies: Bool = true) {
+        if reclaimPromiseCopies {
+            for item in items where ids.contains(item.id) { schedulePromiseReclaim(for: item) }
+        }
         items.removeAll { ids.contains($0.id) }
         selection.subtract(ids)
         resetPresentationIfEmpty()
     }
 
     func clear() {
+        for item in items { schedulePromiseReclaim(for: item) }
         items.removeAll()
         selection.removeAll()
         resetPresentationIfEmpty()

@@ -346,7 +346,10 @@ final class ShelfWindowController: NSWindowController {
         panel.resignKey()
     }
 
-    func restore() {
+    /// - Parameter frame: 还原后的目标 frame。`show` 会把按光标算好的位置传进来：
+    ///   **动画一旦启动就会覆盖随后的同步定位**（实测最终停在动画目标上），
+    ///   所以必须先算好位置、再启动还原动画，顺序反了窗口就留在胶囊原位。
+    func restore(to frame: CGRect? = nil) {
         guard isCollapsed, !store.isDraggingOut, !store.isDropTargeted else { return }
         isCollapsed = false
 
@@ -355,7 +358,7 @@ final class ShelfWindowController: NSWindowController {
         let size = store.presentation.isExpanded ? ShelfLayout.expandedSize : ShelfLayout.stackSize
         let fullSize = CGSize(width: size.width + ShelfLayout.shadowInset * 2,
                              height: size.height + ShelfLayout.shadowInset * 2)
-        let frame = clampedFrame(centered: CGPoint(x: panel.frame.midX, y: panel.frame.midY), size: fullSize)
+        let target = frame ?? clampedFrame(centered: CGPoint(x: panel.frame.midX, y: panel.frame.midY), size: fullSize)
 
         capsuleHost.isHidden = true
         hostingView.isHidden = false
@@ -365,9 +368,10 @@ final class ShelfWindowController: NSWindowController {
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.22
             ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            panel.animator().setFrame(frame, display: true)
+            panel.animator().setFrame(target, display: true)
         } completionHandler: { [weak self] in
-            self?.panel.makeKey()
+            guard let self, self.panel.isVisible else { return }
+            self.panel.makeKey()
         }
     }
 
@@ -405,12 +409,21 @@ final class ShelfWindowController: NSWindowController {
             autoPresentation = true
             startOutsideClickMonitor()
         }
-        if isCollapsed { restore() }
-        if !panel.isVisible {
-            panel.alphaValue = 0
-            panel.orderFrontRegardless()
+        if isCollapsed {
+            // 收起态：先按光标算好还原后的位置，再让还原动画直接朝它走。
+            let size = store.presentation.isExpanded ? ShelfLayout.expandedSize : ShelfLayout.stackSize
+            let fullSize = CGSize(width: size.width + ShelfLayout.shadowInset * 2,
+                                  height: size.height + ShelfLayout.shadowInset * 2)
+            restore(to: frame(near: point, size: fullSize, topAnchored: topAnchored))
+            // 还原被拖放状态挡住时（isCollapsed 仍为 true），至少把胶囊挪到光标处。
+            if isCollapsed { position(near: point, topAnchored: topAnchored) }
+        } else {
+            if !panel.isVisible {
+                panel.alphaValue = 0
+                panel.orderFrontRegardless()
+            }
+            position(near: point, topAnchored: topAnchored)
         }
-        position(near: point, topAnchored: topAnchored)
         if focus { panel.makeKey() }
         perchLog("show -> positioned at \(panel.frame), visible=\(panel.isVisible), alpha=\(panel.alphaValue)")
         NSAnimationContext.runAnimationGroup { ctx in
@@ -459,17 +472,21 @@ final class ShelfWindowController: NSWindowController {
         outsideClickMonitor = nil
     }
 
-    private func position(near point: CGPoint, topAnchored: Bool) {
-        // 按光标实际所在的屏幕定位；落在两屏缝隙里时取最近的一块（见 ScreenGeometry.screen(for:)）。
-        guard let screen = ScreenGeometry.screen(for: point) ?? ScreenGeometry.fallbackScreen else { return }
-        let size = panel.frame.size
+    /// 按光标算窗口 frame：取光标实际所在的屏幕（缝隙取最近屏），夹在可见区内。
+    private func frame(near point: CGPoint, size: CGSize, topAnchored: Bool) -> CGRect? {
+        guard let screen = ScreenGeometry.screen(for: point) ?? ScreenGeometry.fallbackScreen else { return nil }
         let vf = screen.visibleFrame
         var x = point.x - size.width / 2
         // 顶部投放：上沿紧贴菜单栏下缘往下展开，光标因此落在面板里（松手接得住）。
         var y = topAnchored ? vf.maxY - size.height - 4 : point.y - size.height - 12
         x = min(max(x, vf.minX + 8), vf.maxX - size.width - 8)
         y = min(max(y, vf.minY + 8), max(vf.minY + 8, vf.maxY - size.height - 8))
-        panel.setFrameOrigin(CGPoint(x: x, y: y))
+        return CGRect(x: x, y: y, width: size.width, height: size.height)
+    }
+
+    private func position(near point: CGPoint, topAnchored: Bool) {
+        guard let frame = frame(near: point, size: panel.frame.size, topAnchored: topAnchored) else { return }
+        panel.setFrameOrigin(frame.origin)
     }
 
     // MARK: - 窗口边界

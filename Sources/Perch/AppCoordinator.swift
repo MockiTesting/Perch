@@ -17,6 +17,9 @@ final class AppCoordinator: NSObject, NSWindowDelegate {
 
     @ObservationIgnored private var pendingDragHide: Task<Void, Never>?
     @ObservationIgnored private var pendingDragOutCheck: Task<Void, Never>?
+    /// 每次呼出加一。拖出后的「空了就收」任务醒来时先比对它：
+    /// 期间用户又呼出过（哪怕暂存区还是空的），这次收起就作废。
+    @ObservationIgnored private var showGeneration = 0
 
     /// 供设置页读取的辅助功能权限状态。
     var hasAccessibilityTrust: Bool { observation.hasAccessibilityTrust }
@@ -29,6 +32,8 @@ final class AppCoordinator: NSObject, NSWindowDelegate {
 
     func start() {
         perchLog("start() begin")
+        // 上次运行遗留的承诺副本（崩溃、拖出后未回收）在这里统一清掉。
+        ShelfStore.purgePromiseDirectory()
         settings.onChange = { [weak self] in self?.applySettings() }
         hotKey.onPress = { [weak self] in self?.showShelf() }
         observation.onActivation = { [weak self] reason, point in self?.activate(reason, point: point) }
@@ -39,6 +44,8 @@ final class AppCoordinator: NSObject, NSWindowDelegate {
             guard let self else { return }
             self.topZone.setHintVisible(false)
             self.shelf.clearAutoPresentation()
+            self.store.pruneMissingEntries()
+            self.beginShow()
             self.shelf.show(near: point, focus: true, topAnchored: true)
         }
         shelf.onHide = { [weak self] in
@@ -47,6 +54,9 @@ final class AppCoordinator: NSObject, NSWindowDelegate {
             self.topZone.setHintVisible(true)
         }
         store.onDragOutCompleted = { [weak self] operation in self?.handleDragOut(operation) }
+        // 保留档移动拖出：文件可能在拖出后很久才全部离开源位置（跨卷复制），
+        // 那时若暂存区因此变空，同样按「空了就收」处理。
+        store.onDragOutEmptied = { [weak self] in self?.scheduleHideIfEmptiedAfterDragOut() }
         observation.start()
         applySettings()
         perchLog("start() done, hasAccessibilityTrust=\(observation.hasAccessibilityTrust)")
@@ -82,11 +92,27 @@ final class AppCoordinator: NSObject, NSWindowDelegate {
             shelf.hide()
             return
         }
-        // 条目在拖出回调里已按策略移出，落点完成后再判空。
+        scheduleHideIfEmptiedAfterDragOut()
+    }
+
+    /// 记一次新的呼出：作废此前排队的「空了就收」，避免它把刚打开的暂存区关掉。
+    private func beginShow() {
+        showGeneration &+= 1
         pendingDragOutCheck?.cancel()
+        pendingDragOutCheck = nil
+    }
+
+    /// 拖出把暂存区清空后，等落点收尾再关；挂提示时先让人读完。
+    ///
+    /// 默认策略在拖出瞬间就清空并走到这里；保留档的移动要等文件真的离开源位置
+    /// （跨卷移动可能要几分钟），由 `store.onDragOutEmptied` 在清空那一刻再调一次。
+    private func scheduleHideIfEmptiedAfterDragOut() {
+        pendingDragOutCheck?.cancel()
+        let generation = showGeneration
         pendingDragOutCheck = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(450))
             guard !Task.isCancelled, let self else { return }
+            guard self.showGeneration == generation else { return }
             guard self.store.isEmpty, self.shelf.isShown else { return }
             // 这次拖出如果什么都没改动（拖回源目录），会挂一条提示。先让人读完再收，
             // 否则架子一闪就消失，看起来像文件被弄丢了。
@@ -96,7 +122,8 @@ final class AppCoordinator: NSObject, NSWindowDelegate {
                     try? await Task.sleep(for: .milliseconds(120))
                 }
             }
-            guard !Task.isCancelled, self.store.isEmpty, self.shelf.isShown else { return }
+            guard !Task.isCancelled, self.showGeneration == generation else { return }
+            guard self.store.isEmpty, self.shelf.isShown else { return }
             perchLog("close after drag-out (shelf emptied by move)")
             self.shelf.hide()
         }
@@ -107,6 +134,9 @@ final class AppCoordinator: NSObject, NSWindowDelegate {
         // 任意屏幕都可以呈现（含外接屏）；窗口随后由 ShelfWindowController 定位到光标所在屏。
         // 用「最近屏幕」而不是严格命中：光标落在两屏之间的缝里时也要能唤出。
         guard ScreenGeometry.screen(for: point) != nil else { return }
+        // 源文件可能在暂存区开着期间被外部移走或删除：每次呼出顺手清掉已失效的条目。
+        store.pruneMissingEntries()
+        beginShow()
         // 任何呼出都先撤掉顶部提示条（投放能力保留）：否则「拖拽中按快捷键」会看到
         // 顶部提示和暂存区同时出现——本轮问题 1。
         topZone.setHintVisible(false)

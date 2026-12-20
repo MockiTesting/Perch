@@ -6,7 +6,7 @@ set -euo pipefail
 
 CERT_NAME="Perch Development"
 KEYCHAIN="$HOME/Library/Keychains/PerchCodesign.keychain-db"
-KEYCHAIN_PW="perch-dev"
+KEYCHAIN_PW="${PERCH_KEYCHAIN_PASSWORD:?请先设置环境变量 PERCH_KEYCHAIN_PASSWORD（专用钥匙串口令）}"
 
 echo "==> 创建专用钥匙串"
 security delete-keychain "$KEYCHAIN" 2>/dev/null || true
